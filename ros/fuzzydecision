@@ -1,0 +1,171 @@
+#!/usr/bin/env python
+# -*- coding: utf-8 -*-
+
+# ===========================================================================
+# File Name:fuzzydecision
+# Author:Rex Wan
+# Version:V2 (Transbot Real-World Optimized)
+# Description: Fuzzy Decision for DWA Navigation
+# ===========================================================================
+
+# 避免=0, 一定要有值
+from __future__ import division, print_function, absolute_import
+
+
+# ===== 隸屬函數定義(梯形) =====
+# DWA 軌跡預測極限0.9m, 實車煞車距離0.12m
+NEAR_PARAMS = (0.0, 0.0, 0.35, 0.7)
+FAR_PARAMS  = (0.35, 0.7, 1.2, 1.2)
+
+# ===== 定義規則 =====
+# ===== 權重定義 =====
+ALPHA_H, ALPHA_M, ALPHA_L = 0.8, 0.5, 0.2      # 0.8, 0.6, 0.2
+BETA_H,  BETA_M,  BETA_L  = 0.85, 0.5, 0.1     # 0.48, 0.4, 0.1
+GAMMA_H, GAMMA_M, GAMMA_L = 0.85, 0.5, 0.15     # 0.85, 0.7, 0.3
+
+# 規則(障礙物分佈)
+RULES = [
+    (('near','near','near'), (ALPHA_L, BETA_H, GAMMA_L)),  # 三面近 → 強避障、降速
+    (('near','far' ,'near'), (ALPHA_L, BETA_H, GAMMA_M)),  # 前近+右近
+    (('near','near','far' ), (ALPHA_L, BETA_H, GAMMA_M)),  # 前近+左近
+    (('near','far' ,'far' ), (ALPHA_L, BETA_H, GAMMA_M)),  # 只有前近 
+    (('far' ,'near','near'), (ALPHA_M, BETA_H, GAMMA_M)),  # 左右近、前遠 → 狹縫穩健通過
+    (('far' ,'far' ,'near'), (ALPHA_H, BETA_L, GAMMA_L)),
+    (('far' ,'near','far' ), (ALPHA_H, BETA_L, GAMMA_L)),
+    (('far' ,'far' ,'far' ), (ALPHA_H, BETA_L, GAMMA_H)),  # 三向遠 → 快速前進
+]
+
+# ==== 參數定義 ====
+def fuzzify_trap(x, a, b, c, d):
+    # 處理肩型函數 (Shoulder function) 的無限延伸邊界
+    if a == b and x <= a: return 1.0
+    if c == d and x >= d: return 1.0
+
+    # 處理完全超出梯形範圍的值
+    if x <= a or x >= d: return 0.0
+
+    # 處理梯形斜坡與平坦區 (此寫法已防禦 a==b 或 c==d 的除以零風險)
+    if a < x < b:
+        return (x - a) / (b - a)
+    elif b <= x <= c:
+        return 1.0
+    elif c < x < d:
+        return (d - x) / (d - c)
+    return 0.0
+
+def fuzzify_inputs(front, left, right):
+    # === raw distance, 回傳每個方向的距離 ====
+    return {
+        'front': {
+            'near': fuzzify_trap(front, *NEAR_PARAMS),
+            'far' : fuzzify_trap(front, *FAR_PARAMS)
+        },
+        'left': {
+            'near': fuzzify_trap(left,  *NEAR_PARAMS),
+            'far' : fuzzify_trap(left,  *FAR_PARAMS)
+        },
+        'right': {
+            'near': fuzzify_trap(right, *NEAR_PARAMS),
+            'far' : fuzzify_trap(right, *FAR_PARAMS)
+        },
+    }
+
+# ==== 模糊推論 ====
+def infer_strengths(fuzz_in, verbose=False):
+    strengths = []
+    for idx, ((f_state, l_state, r_state), outs) in enumerate(RULES, start=1):
+        mu = min(
+            fuzz_in['front'][f_state],
+            fuzz_in['left'][ l_state],
+            fuzz_in['right'][r_state]
+        )
+        strengths.append(mu)
+        if verbose:
+            print("R%02d IF(front=%s, left=%s, right=%s) mu=%.3f THEN=%s" % (
+                idx, f_state, l_state, r_state, mu, str(outs)
+            ))
+    return strengths
+
+# ==== 解模糊化(Sugeno) ====
+def defuzz_sugeno(strengths, eps=1e-9, fallback=(0.8, 0.1, 0.1)):
+    num_a = num_b = num_g = denom = 0.0
+    for mu, rule in zip(strengths, RULES):
+        _, outputs = rule
+        a_out, b_out, g_out = outputs
+        num_a += mu * a_out
+        num_b += mu * b_out
+        num_g += mu * g_out
+        denom += mu
+    if denom <= eps:
+        a, b, g = fallback
+        # 完全無規則啟動時的保守策略(無規則落入直接固定權重)
+        return a, b, g, False
+    return num_a/denom, num_b/denom, num_g/denom, True
+
+# ==== 整合 ====
+def evaluate_fuzzy(front, left, right, verbose=False):
+    fw = fuzzify_inputs(front, left, right)
+    if verbose:
+        print("=== Fuzzification ===")
+        print("Front=%.3f -> near=%.3f, far=%.3f" % (front, fw['front']['near'], fw['front']['far']))
+        print("Left =%.3f -> near=%.3f, far=%.3f"  % (left,  fw['left' ]['near'], fw['left' ]['far']))
+        print("Right=%.3f -> near=%.3f, far=%.3f\n" % (right, fw['right']['near'], fw['right']['far']))
+    strengths = infer_strengths(fw, verbose=verbose)
+    return defuzz_sugeno(strengths)
+
+# 前方距離（防止反直覺)
+# 允收標準 Front 越近 ⇒ β 不下降、γ 不上升
+def _quick_scan_front_monotonic(left_fix=2.0, right_fix=2.0):
+    print("\n=== Quick scan: front monotonicity check ===")
+    prev_b = prev_g = None
+    
+    # 由遠到近掃描（4 → 0）
+    for f in [0, 0.5, 1, 1.5, 2, 2.5, 3, 3.5, 4]:
+        a, b, g = evaluate_fuzzy(f, left_fix, right_fix, verbose=False)
+
+        # 當距離變「更近」時：β 不應下降 = 當前 b >= 先前 b
+        flag_b = "" if (prev_b is None or b >= prev_b - 1e-6) else " (beta_down?)"
+
+        # 當距離變「更近」時：γ 不應上升 = 當前 g <= 先前 g
+        flag_g = "" if (prev_g is None or g <= prev_g + 1e-6) else " (gamma_up?)"
+        print("front=%3s -> beta=%.3f%s, gamma=%.3f%s" % (str(f), b, flag_b, g, flag_g))
+        prev_b, prev_g = b, g
+
+# 速印 Near/Far 的 μ 值
+# 允收標準:x=0 時 Near≈1.00、Far≈0.00, x=4 時 Near≈0.00、Far≈1.00, x=1.5 重疊區 Near≈0.5、Far≈0.5
+def _quick_check_membership():
+    xs = [0, 0.5, 1, 1.5, 2, 3, 4]
+    print("\n=== Quick check: membership values ===")
+    for x in xs:
+        near = fuzzify_trap(x, *NEAR_PARAMS)
+        far  = fuzzify_trap(x, *FAR_PARAMS)
+        print("x=%3s  Near=%.2f  Far=%.2f" % (str(x), near, far))
+
+def fuzzy_snapshot(front, left, right):
+    fw = fuzzify_inputs(front, left, right)   # μ 值（Near/Far membership）
+    strengths = infer_strengths(fw, verbose=False)  # 各規則啟動強度 μ
+    alpha, beta, gamma, ok = defuzz_sugeno(strengths)  # Sugeno 輸出（含是否有規則啟動)
+    
+    # 取前三高的規則
+    top = sorted([(mu, i+1) for i, mu in enumerate(strengths)], reverse=True)[:3]
+    return {
+        "input": {"front": front, "left": left, "right": right},
+        "membership": fw,                       # e.g. fw['front']['near'], fw['front']['far']
+        "rule_strengths": strengths,            # list[μ]，與 RULES 順序相同
+        "top_rules": top,                       # [(μ, rule_index)]，已排序
+        "output": {"alpha": alpha, "beta": beta, "gamma": gamma, "valid": ok},
+    }
+
+# 將快照用單行濃縮輸出，方便主程式寫 log ===
+def format_fuzzy_snapshot_line(snap):
+    f = snap["input"]["front"]; l = snap["input"]["left"]; r = snap["input"]["right"]
+    a = snap["output"]["alpha"]; b = snap["output"]["beta"]; g = snap["output"]["gamma"]; ok = snap["output"]["valid"]
+    top = " ".join(["R{}={:.2f}".format(idx, mu) for (mu, idx) in snap["top_rules"]])
+    # 三行：IN、RULE、OUT
+    line_in   = "[FUZZY][IN]  F={:.2f} L={:.2f} R={:.2f}".format(f,l,r)
+    line_rule = "[FUZZY][RULE] top3: {}".format(top if top else "none")
+    line_out  = "[FUZZY][OUT] α={:.3f} β={:.3f} γ={:.3f} | rules_active={}".format(a,b,g, ok)
+    return line_in, line_rule, line_out
+
+if __name__ == '__main__':
+    pass
